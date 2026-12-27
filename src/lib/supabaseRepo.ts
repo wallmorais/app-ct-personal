@@ -209,21 +209,49 @@ export async function fetchAppData(userId: string): Promise<AppData | null> {
   };
 }
 
-/** Persist atômico via RPC — tudo numa única transaction no Postgres. */
-export async function persistAppData(_userId: string, data: AppData): Promise<void> {
+/**
+ * Versão atual dos dados do usuário no servidor. Devolve null se o banco ainda
+ * não tem a migração 010 — o app segue funcionando, sem a conferência.
+ */
+export async function fetchDataVersion(userId: string): Promise<number | null> {
+  const { data, error } = await supabase
+    .from('data_versions')
+    .select('version')
+    .eq('user_id', userId)
+    .maybeSingle();
+  if (error) {
+    if (error.code === 'PGRST205' || error.code === '42P01') return null;
+    throw error;
+  }
+  return data ? Number(data.version) : 0;
+}
+
+/**
+ * Persist atômico via RPC — tudo numa única transaction no Postgres.
+ *
+ * Com `expectedVersion`, o servidor só grava se ainda estiver nessa versão e
+ * devolve a nova; caso contrário falha com código PT409, sem alterar nada.
+ */
+export async function persistAppData(
+  _userId: string,
+  data: AppData,
+  expectedVersion: number | null = null,
+): Promise<number | null> {
   console.info('[PT.Control] ⏳ Persistindo no Supabase…', {
     alunos: data.alunos.length,
     registros: data.registros.length,
     slots: data.slots.length,
   });
-  const { error } = await supabase.rpc('persist_app_data', {
-    payload: data,
-  });
+  const { data: newVersion, error } =
+    expectedVersion === null
+      ? await supabase.rpc('persist_app_data', { payload: data })
+      : await supabase.rpc('persist_app_data_checked', { payload: data, expected_version: expectedVersion });
   if (error) {
-    console.error('[PT.Control] ❌ RPC persist_app_data falhou:', error.message, error);
+    console.error('[PT.Control] ❌ Gravação no Supabase falhou:', error.message, error);
     throw error;
   }
   console.info('[PT.Control] ✅ Dados persistidos no Supabase.');
+  return expectedVersion === null ? null : Number(newVersion);
 }
 
 export async function fetchProfile(userId: string): Promise<Profile | null> {

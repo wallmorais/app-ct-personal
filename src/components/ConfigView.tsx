@@ -28,6 +28,7 @@ import {
   type BackupEntry,
   type DataSummary,
 } from '../lib/storage';
+import { listConflictCopies, deleteConflictCopy, conflictFileName, type ConflictCopy } from '../lib/conflictCopies';
 import {
   getNotificationPermission,
   requestNotificationPermission,
@@ -772,9 +773,20 @@ export default function ConfigView({
   const [backupParaExcluir, setBackupParaExcluir] = useState<string | null>(null);
   const [pendingBackup, setPendingBackup] = useState<{ data: AppData; fileName: string } | null>(null);
 
+  const userId = session?.user.id;
+  const [copias, setCopias] = useState<ConflictCopy[]>(() => (userId ? listConflictCopies(userId) : []));
+  const [copiaParaExcluir, setCopiaParaExcluir] = useState<string | null>(null);
+
   useEffect(() => {
     setBackups(listBackups());
-  }, [data]);
+    setCopias(userId ? listConflictCopies(userId) : []);
+  }, [data, userId]);
+
+  function handleDeleteCopy(id: string) {
+    deleteConflictCopy(id);
+    setCopias(userId ? listConflictCopies(userId) : []);
+    setCopiaParaExcluir(null);
+  }
 
   function handleTimeChange(value: string) {
     setData((prev) => ({ ...prev, config: { ...prev.config, notificationTime: value } }));
@@ -825,9 +837,13 @@ export default function ConfigView({
   }
 
   function handleManualBackup() {
-    const entry = createAutoBackup(data);
-    setBackups(listBackups());
-    setToast({ type: 'success', message: `Backup criado: ${entry.name}` });
+    try {
+      const entry = createAutoBackup(data);
+      setBackups(listBackups());
+      setToast({ type: 'success', message: `Backup criado: ${entry.name}` });
+    } catch {
+      setToast({ type: 'error', message: 'Sem espaço neste aparelho. Use "Exportar backup (JSON)".' });
+    }
   }
 
   function handleDeleteBackup(name: string) {
@@ -1073,6 +1089,48 @@ export default function ConfigView({
         )}
       </section>
 
+      {/* Cópias guardadas em conflitos de sincronização */}
+      {copias.length > 0 && (
+        <section className="bg-base-card border border-base-border rounded-2xl p-4 space-y-3">
+          <div className="flex items-center gap-2 text-electric">
+            <Archive size={18} />
+            <h3 className="text-sm font-semibold">Cópias de conflito</h3>
+          </div>
+          <p className="text-xs text-base-muted">
+            Quando este aparelho e o servidor divergiram, as duas versões foram guardadas aqui. Os backups automáticos
+            não as apagam. Só o conflito mais recente é mantido. Importar uma delas substitui todos os dados atuais.
+          </p>
+          <div className="space-y-2">
+            {copias.map((c) => (
+              <div key={c.id} className="bg-base-surface border border-base-border rounded-xl px-3 py-2.5 space-y-2">
+                <div className="flex items-center gap-2">
+                  <p className="flex-1 text-xs font-semibold">{formatDateTime(c.createdAt)}</p>
+                  <button
+                    onClick={() => setCopiaParaExcluir(c.id)}
+                    aria-label="Excluir cópia de conflito"
+                    className="w-9 h-9 rounded-lg bg-red-500/10 text-red-600 dark:text-red-400 flex items-center justify-center active:bg-red-500/20 shrink-0"
+                  >
+                    <Trash2 size={16} />
+                  </button>
+                </div>
+                <div className="grid grid-cols-2 gap-2">
+                  {(['local', 'server'] as const).map((lado) => (
+                    <button
+                      key={lado}
+                      onClick={() => downloadBackup({ name: conflictFileName(c, lado), createdAt: c.createdAt, data: c[lado] })}
+                      className="flex items-center justify-center gap-1.5 py-2 rounded-lg bg-base-card text-electric text-xs font-semibold active:bg-base-hover/5"
+                    >
+                      <HardDriveDownload size={14} />
+                      {lado === 'local' ? 'Deste aparelho' : 'Do servidor'}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
+
       {/* Exportar / Importar */}
       <section className="bg-base-card border border-base-border rounded-2xl p-4 space-y-3">
         <div className="flex items-center gap-2 text-electric">
@@ -1126,6 +1184,15 @@ export default function ConfigView({
           message={`Excluir o backup ${backupParaExcluir}?`}
           onCancel={() => setBackupParaExcluir(null)}
           onConfirm={() => handleDeleteBackup(backupParaExcluir)}
+        />
+      )}
+
+      {copiaParaExcluir && (
+        <ConfirmDialog
+          title="Excluir cópia de conflito"
+          message="Excluir as duas versões guardadas neste conflito? Não há como recuperar depois."
+          onCancel={() => setCopiaParaExcluir(null)}
+          onConfirm={() => handleDeleteCopy(copiaParaExcluir)}
         />
       )}
 

@@ -188,9 +188,16 @@ export function parseBackupPayload(raw: string): AppData {
  */
 const OFFLINE_EDITS_KEY = 'pt-control:offline-edits';
 
-export function markOfflineEdits(userId: string): void {
+/** Versão do servidor em que as alterações ainda não salvas se basearam. */
+const OFFLINE_BASE_KEY = 'pt-control:offline-base';
+
+/** Marca alterações não salvas. A versão de base registrada na primeira marca é mantida. */
+export function markOfflineEdits(userId: string, baseVersion: number | null = null): void {
+  if (hasOfflineEdits(userId)) return;
   try {
+    localStorage.removeItem(OFFLINE_BASE_KEY);
     localStorage.setItem(OFFLINE_EDITS_KEY, userId);
+    if (baseVersion !== null) localStorage.setItem(OFFLINE_BASE_KEY, String(baseVersion));
   } catch {
     /* sem espaço/sem acesso: a marca em memória ainda cobre a sessão atual */
   }
@@ -204,16 +211,64 @@ export function hasOfflineEdits(userId: string): boolean {
   }
 }
 
-export function clearOfflineEdits(): void {
+export function getOfflineBase(): number | null {
   try {
-    localStorage.removeItem(OFFLINE_EDITS_KEY);
+    const raw = localStorage.getItem(OFFLINE_BASE_KEY);
+    return raw === null ? null : Number(raw);
+  } catch {
+    return null;
+  }
+}
+
+/** Atualiza a base quando uma gravação dá certo mas ainda há alterações na fila. */
+export function rebaseOfflineEdits(version: number): void {
+  try {
+    localStorage.setItem(OFFLINE_BASE_KEY, String(version));
   } catch {
     /* ignore */
   }
 }
 
-export function saveData(data: AppData): void {
-  localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
+export function clearOfflineEdits(): void {
+  try {
+    localStorage.removeItem(OFFLINE_EDITS_KEY);
+    localStorage.removeItem(OFFLINE_BASE_KEY);
+  } catch {
+    /* ignore */
+  }
+}
+
+const VERSIONED_KEY = 'pt-control:versioned-sync';
+
+/**
+ * Na primeira leitura com controle de versão neste aparelho, guarda o cache
+ * local se ele difere do servidor: o app antigo pode ter deixado ali alterações
+ * que o servidor recusou. Acontece uma única vez.
+ */
+export function backupBeforeFirstVersionedSync(data: AppData, differsFromServer: boolean): void {
+  try {
+    if (localStorage.getItem(VERSIONED_KEY)) return;
+    if (differsFromServer && data.alunos.length > 0) {
+      createSafetyBackup(data, new Date(), 'antes_da_atualizacao');
+    }
+    localStorage.setItem(VERSIONED_KEY, '1');
+  } catch {
+    /* sem espaço: não marca, para tentar de novo na próxima abertura */
+  }
+}
+
+/**
+ * Grava o cache local. Devolve false se o aparelho não aceitou (sem espaço):
+ * o cache anterior continua lá, desatualizado, e quem chama não pode tratá-lo
+ * como se tivesse as alterações mais recentes.
+ */
+export function saveData(data: AppData): boolean {
+  try {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export function exportData(data: AppData): void {
@@ -264,7 +319,11 @@ interface BackupMeta {
 export function listBackups(): BackupEntry[] {
   const raw = localStorage.getItem(BACKUP_FOLDER_KEY);
   if (raw === null) {
-    localStorage.setItem(BACKUP_FOLDER_KEY, JSON.stringify([])); // cria a pasta
+    try {
+      localStorage.setItem(BACKUP_FOLDER_KEY, JSON.stringify([])); // cria a pasta
+    } catch {
+      /* sem espaço: a pasta é criada numa próxima vez */
+    }
     return [];
   }
   try {
@@ -335,7 +394,11 @@ export function runScheduledBackup(data: AppData, now: Date = new Date()): Backu
     const last = new Date(lastBackupAt);
     if (daysBetween(now, last) < BACKUP_INTERVAL_DAYS) return null;
   }
-  return createAutoBackup(data, now);
+  try {
+    return createAutoBackup(data, now);
+  } catch {
+    return null; // sem espaço: o app abre normalmente e tenta na próxima vez
+  }
 }
 
 /** Próxima data prevista de backup automático (para exibir na tela). */
@@ -387,10 +450,14 @@ export function summarizeData(data: AppData): DataSummary {
  * nem uma cópia de segurança anterior, e não mexe no calendário do backup
  * automático. Entra na mesma lista e na mesma regra de retenção.
  */
-export function createSafetyBackup(data: AppData, now: Date = new Date()): BackupEntry {
+export function createSafetyBackup(
+  data: AppData,
+  now: Date = new Date(),
+  prefix = 'antes_da_importacao',
+): BackupEntry {
   const stamp = now.toISOString().slice(0, 19).replace('T', '_').replace(/:/g, '-');
   const entry: BackupEntry = {
-    name: `antes_da_importacao_${stamp}.json`,
+    name: `${prefix}_${stamp}.json`,
     createdAt: now.toISOString(),
     data,
   };

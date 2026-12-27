@@ -9,8 +9,14 @@ import {
   markOfflineEdits,
   hasOfflineEdits,
   clearOfflineEdits,
+  getOfflineBase,
+  rebaseOfflineEdits,
+  backupBeforeFirstVersionedSync,
+  downloadBackup,
 } from './lib/storage';
-import { fetchAppData, persistAppData, fetchProfile } from './lib/supabaseRepo';
+import { saveConflictCopy, conflictFileName, type ConflictCopy } from './lib/conflictCopies';
+import { persistAppData, fetchProfile, fetchDataVersion } from './lib/supabaseRepo';
+import { readServer, sameData, CONFLICT_CODE, OUTDATED_CODE } from './lib/syncVersion';
 import { sendReminderNotification } from './lib/notifications';
 import { currentTimeHHMM, todayDow, todayISO } from './lib/date';
 import { isProfessorOnVacation, isStudentActiveOnDate, computeUpdatedRegistro } from './lib/periods';
@@ -45,7 +51,9 @@ export default function App() {
   const [loadFailed, setLoadFailed] = useState(false);
   // Leitura deu certo depois de uma falha, mas houve alterações offline neste
   // aparelho: o usuário precisa escolher qual versão manter.
-  const [conflict, setConflict] = useState<{ remote: AppData } | null>(null);
+  const [conflict, setConflict] = useState<{ remote: AppData; version: number | null; local: AppData; saved: boolean } | null>(null);
+  // O aparelho recusou gravar o cache local (sem espaço).
+  const [localSaveFailed, setLocalSaveFailed] = useState(false);
   const [syncErrorMessage, setSyncErrorMessage] = useState<string | null>(null);
   const [lastSavedAt, setLastSavedAt] = useState<string | null>(null);
   const syncedUserIdRef = useRef<string | null>(null);
@@ -59,6 +67,12 @@ export default function App() {
   const loadBaselineRef = useRef<AppData | null>(null);
   const loadHadFailureRef = useRef(false);
   const loadInFlightRef = useRef(false);
+  // Versão do servidor em que os dados deste aparelho se baseiam (null = sem controle).
+  const versionRef = useRef<number | null>(null);
+  // Último `data` sabidamente igual ao servidor: não precisa ser regravado.
+  const syncedDataRef = useRef<AppData | null>(null);
+  // Gravações em fila: cada uma depende da versão devolvida pela anterior.
+  const saveChainRef = useRef<Promise<void>>(Promise.resolve());
 
   // Aplica o tema escolhido e, no modo "sistema", reage à troca do SO.
   useEffect(() => {
@@ -97,46 +111,85 @@ export default function App() {
 
   useEffect(() => {
     // Cache local sempre atualizado primeiro (para offline/reload instantâneo).
-    saveData(data);
+    const cached = saveData(data);
+    setLocalSaveFailed(!cached);
+    // Sem o cache atualizado, nenhuma marca de pendência pode sobrar: na próxima
+    // abertura ela faria o cache ANTIGO ser enviado por cima do servidor.
+    if (!cached) clearOfflineEdits();
     // Alteração feita enquanto a leitura do servidor falhava: deixa marcado
     // (inclusive para depois de fechar o app) que há mudanças só neste aparelho.
-    if (loadHadFailureRef.current && data !== loadBaselineRef.current && syncedUserIdRef.current) {
+    if (cached && loadHadFailureRef.current && data !== loadBaselineRef.current && syncedUserIdRef.current) {
       markOfflineEdits(syncedUserIdRef.current);
     }
     if (!isSupabaseConfigured || !remoteReady) return;
     if (typeof session !== 'object' || !session) return;
     const userId = session.user.id;
+    // Veio do servidor (ou acabou de ser salvo): regravar só criaria uma versão nova à toa.
+    if (data === syncedDataRef.current) {
+      pendingDataRef.current = null;
+      return;
+    }
     pendingDataRef.current = { userId, data };
+    // Se o app fechar antes de gravar, a próxima abertura sabe que há alteração pendente.
+    if (cached && versionRef.current !== null && syncedUserIdRef.current === userId) {
+      markOfflineEdits(userId, versionRef.current);
+    }
     setSyncStatus('syncing');
     window.clearTimeout(persistTimerRef.current);
     persistTimerRef.current = window.setTimeout(() => {
-      const snapshot = data;
-      persistAppData(userId, snapshot)
-        .then(() => {
-          // Só limpa o pendente se nada novo entrou depois deste snapshot.
-          if (pendingDataRef.current?.data === snapshot) pendingDataRef.current = null;
-          setSyncErrorMessage(null);
-          setLastSavedAt(new Date().toISOString());
-          setSyncStatus('saved');
-          logSync('gravacao_ok', `alunos=${snapshot.alunos.length} registros=${snapshot.registros.length}`);
-        })
-        .catch((err) => {
-          // eslint-disable-next-line no-console
-          console.error('Erro Supabase:', err);
-          // eslint-disable-next-line no-console
-          console.error('Detalhes:', {
-            message: err?.message,
-            details: err?.details,
-            hint: err?.hint,
-            code: err?.code,
-          });
-          setSyncErrorMessage(err?.message || 'Erro ao salvar');
-          setSyncStatus('error');
-          logSync('gravacao_falhou', [err?.code, err?.message].filter(Boolean).join(' ') || 'erro desconhecido');
-        });
+      saveChainRef.current = saveChainRef.current.then(() => saveSnapshot(userId, data));
     }, 500);
     return () => window.clearTimeout(persistTimerRef.current);
   }, [data, remoteReady, session]);
+
+  async function saveSnapshot(userId: string, snapshot: AppData) {
+    // Substituído por um estado mais novo (que tem a própria gravação) ou descartado.
+    if (pendingDataRef.current?.data !== snapshot) return;
+    try {
+      const version = (await persistAppData(userId, snapshot, versionRef.current)) ?? null;
+      if (syncedUserIdRef.current !== userId) return;
+      versionRef.current = version;
+      syncedDataRef.current = snapshot;
+      // Só limpa o pendente se nada novo entrou depois deste snapshot.
+      if (pendingDataRef.current?.data === snapshot) {
+        pendingDataRef.current = null;
+        clearOfflineEdits();
+      } else if (version !== null) {
+        rebaseOfflineEdits(version);
+      }
+      setSyncErrorMessage(null);
+      setLastSavedAt(new Date().toISOString());
+      setSyncStatus('saved');
+      logSync('gravacao_ok', `alunos=${snapshot.alunos.length} registros=${snapshot.registros.length}`);
+    } catch (e) {
+      const err = e as { message?: string; details?: string; hint?: string; code?: string };
+      if (syncedUserIdRef.current !== userId) return;
+      if (err?.code === CONFLICT_CODE || err?.code === OUTDATED_CODE) {
+        // Outro aparelho gravou antes (ou este abriu antes da migração do banco):
+        // nada foi alterado no servidor. Para de gravar e relê, o que leva à
+        // pergunta sobre qual versão manter.
+        logSync('gravacao_recusada_versao');
+        markOfflineEdits(userId, versionRef.current);
+        pendingDataRef.current = null;
+        setRemoteReady(false);
+        setSyncStatus('idle');
+        void loadRemote(userId);
+        return;
+      }
+      // eslint-disable-next-line no-console
+      console.error('Erro Supabase:', err);
+      // eslint-disable-next-line no-console
+      console.error('Detalhes:', {
+        message: err?.message,
+        details: err?.details,
+        hint: err?.hint,
+        code: err?.code,
+      });
+      setSyncErrorMessage(err?.message || 'Erro ao salvar');
+      setSyncStatus('error');
+      logSync('gravacao_falhou', [err?.code, err?.message].filter(Boolean).join(' ') || 'erro desconhecido');
+    }
+  }
 
   // Flush pendente ao fechar/recarregar a aba — garante que o último estado
   // chegue ao Supabase mesmo que o debounce ainda não tenha disparado.
@@ -148,7 +201,9 @@ export default function App() {
       if (!pending || typeof session !== 'object' || !session) return;
       pendingDataRef.current = null;
       window.clearTimeout(persistTimerRef.current);
-      const url = `${import.meta.env.VITE_SUPABASE_URL}/rest/v1/rpc/persist_app_data`;
+      const version = versionRef.current;
+      const rpc = version === null ? 'persist_app_data' : 'persist_app_data_checked';
+      const url = `${import.meta.env.VITE_SUPABASE_URL}/rest/v1/rpc/${rpc}`;
       fetch(url, {
         method: 'POST',
         keepalive: true,
@@ -157,7 +212,9 @@ export default function App() {
           apikey: import.meta.env.VITE_SUPABASE_ANON_KEY as string,
           Authorization: `Bearer ${session.access_token}`,
         },
-        body: JSON.stringify({ payload: pending.data }),
+        body: JSON.stringify(
+          version === null ? { payload: pending.data } : { payload: pending.data, expected_version: version },
+        ),
       }).catch(() => {});
     }
     window.addEventListener('pagehide', flushBeforeUnload);
@@ -182,8 +239,12 @@ export default function App() {
     if (loadInFlightRef.current) return;
     loadInFlightRef.current = true;
     try {
-      const [remote, prof] = await Promise.all([fetchAppData(userId), fetchProfile(userId)]);
+      const [snapshot, prof] = await Promise.all([readServer(userId), fetchProfile(userId)]);
       if (syncedUserIdRef.current !== userId) return; // sessão trocou no meio
+      const { version } = snapshot;
+      // Vazio com versão > 0 = esvaziado de propósito em outro lugar, e não
+      // "primeiro acesso": o cache deste aparelho não pode subir por cima.
+      const remote = snapshot.remote ?? (version ? emptyAppData() : null);
       setProfile(prof);
 
       const editedOffline =
@@ -197,17 +258,29 @@ export default function App() {
         remote ? `alunos=${remote.alunos.length} registros=${remote.registros.length}` : 'servidor vazio',
       );
 
-      if (remote && editedOffline) {
+      // Alterações pendentes feitas sobre a versão que ainda está no servidor:
+      // ninguém gravou depois, então é seguro enviá-las sem perguntar.
+      const serverUnchanged = version !== null && getOfflineBase() === version;
+      versionRef.current = version;
+      if (remote && version !== null) {
+        backupBeforeFirstVersionedSync(dataRef.current, !sameData(remote, dataRef.current));
+      }
+
+      if (remote && editedOffline && serverUnchanged) {
+        logSync('pendentes_enviadas');
+        syncedDataRef.current = null;
+      } else if (remote && editedOffline && !sameData(remote, dataRef.current)) {
         // eslint-disable-next-line no-console
         console.info('[PT.Control] ⚠️ Alterações offline + dados no servidor — aguardando escolha do usuário.');
         logSync('conflito_detectado');
-        setConflict({ remote });
+        // Guarda os dois lados antes de perguntar: nenhuma escolha perde dados.
+        const local = dataRef.current;
+        setConflict({ remote, version, local, saved: saveConflictCopy(userId, local, remote) });
         return; // remoteReady continua false até o usuário decidir
-      }
-
-      if (remote) {
+      } else if (remote) {
         // Supabase é a fonte de verdade: sempre usa os dados do banco.
         console.info('[PT.Control] 🔵 Usando dados do Supabase (fonte de verdade).');
+        syncedDataRef.current = remote;
         setData(remote);
       } else {
         // Servidor vazio: não há o que conflitar, o estado local é o que vale.
@@ -216,10 +289,13 @@ export default function App() {
         if (hasLocalData) {
           // Primeiro acesso com dados locais pendentes → sobe para o banco.
           console.info('[PT.Control] ⬆️ Enviando dados locais para o Supabase (migração inicial).');
-          await persistAppData(userId, local);
+          versionRef.current = (await persistAppData(userId, local, version)) ?? null;
+          syncedDataRef.current = local;
         } else {
           console.info('[PT.Control] 🆕 Conta nova — iniciando base vazia.');
-          setData(emptyAppData());
+          const empty = emptyAppData();
+          syncedDataRef.current = empty;
+          setData(empty);
         }
       }
       clearOfflineEdits();
@@ -253,6 +329,8 @@ export default function App() {
     loadBaselineRef.current = dataRef.current;
     loadHadFailureRef.current = false;
     loadInFlightRef.current = false;
+    versionRef.current = null;
+    syncedDataRef.current = null;
     void loadRemote(userId);
   }, [session, loadRemote]);
 
@@ -280,16 +358,54 @@ export default function App() {
     };
   }, [loadFailed, loadRemote]);
 
+  // Ao voltar para o app, busca o que outro aparelho tenha salvo, desde que não
+  // haja alteração local esperando gravação.
+  useEffect(() => {
+    if (!remoteReady) return;
+    async function refresh() {
+      const userId = syncedUserIdRef.current;
+      const known = versionRef.current;
+      if (!userId || known === null || pendingDataRef.current || document.visibilityState !== 'visible') return;
+      try {
+        if ((await fetchDataVersion(userId)) === known) return;
+        const snapshot = await readServer(userId);
+        if (pendingDataRef.current || syncedUserIdRef.current !== userId) return;
+        const { version } = snapshot;
+        const remote = snapshot.remote ?? (version ? emptyAppData() : null);
+        if (!remote) return;
+        versionRef.current = version;
+        syncedDataRef.current = remote;
+        setData(remote);
+        logSync('atualizado_do_servidor');
+      } catch {
+        /* sem conexão: a conferência de versão na gravação continua protegendo */
+      }
+    }
+    const handler = () => void refresh();
+    window.addEventListener('focus', handler);
+    window.addEventListener('online', handler);
+    document.addEventListener('visibilitychange', handler);
+    return () => {
+      window.removeEventListener('focus', handler);
+      window.removeEventListener('online', handler);
+      document.removeEventListener('visibilitychange', handler);
+    };
+  }, [remoteReady]);
+
   // Resolução do conflito: só aqui a sincronização é liberada.
   function keepLocalData() {
     logSync('conflito_manteve_aparelho');
     clearOfflineEdits();
+    syncedDataRef.current = null;
     setConflict(null);
     setRemoteReady(true); // o efeito de persistência envia o estado deste aparelho
   }
 
   function useServerData() {
-    if (conflict) setData(conflict.remote);
+    if (conflict) {
+      syncedDataRef.current = conflict.remote;
+      setData(conflict.remote);
+    }
     logSync('conflito_usou_servidor');
     clearOfflineEdits();
     setConflict(null);
@@ -438,7 +554,14 @@ export default function App() {
         errorMessage={syncErrorMessage}
         onRetry={syncStatus === 'offline' ? retryLoad : () => setData((d) => ({ ...d }))}
       />
-      {conflict && <SyncConflictDialog onKeepLocal={keepLocalData} onUseServer={useServerData} />}
+      {conflict && (
+        <SyncConflictDialog
+          saved={conflict.saved}
+          onDownload={() => downloadBothVersions(conflict.local, conflict.remote)}
+          onKeepLocal={keepLocalData}
+          onUseServer={useServerData}
+        />
+      )}
       <div className="no-print">
         <SidebarNav view={view} onChange={setView} footer={userMenu('sidebar')} />
       </div>
@@ -453,6 +576,16 @@ export default function App() {
             {userMenu('header')}
           </div>
         </header>
+
+        {localSaveFailed && (
+          <div
+            role="alert"
+            className="no-print mx-4 mt-3 rounded-xl bg-amber-500 text-black text-xs font-medium px-3.5 py-2.5"
+          >
+            Sem espaço neste aparelho: as alterações não ficam guardadas para uso sem conexão. Exporte um backup e
+            exclua cópias antigas em Configurações.
+          </div>
+        )}
 
         {showAlert && (
           <div className="no-print">
@@ -490,10 +623,27 @@ export default function App() {
   );
 }
 
-// Exibido quando a leitura do servidor volta a funcionar depois de o usuário
-// ter alterado dados offline. Não tem "fechar": as duas versões divergem e uma
-// delas será descartada, então a escolha precisa ser explícita.
-function SyncConflictDialog({ onKeepLocal, onUseServer }: { onKeepLocal: () => void; onUseServer: () => void }) {
+// Exibido quando este aparelho tem alterações não salvas e o servidor está
+// diferente. Não tem "fechar": uma das versões passa a valer, então a escolha
+// precisa ser explícita. As duas já foram guardadas antes de perguntar; se o
+// aparelho não conseguiu guardá-las, é preciso baixá-las antes de escolher.
+function SyncConflictDialog({
+  saved,
+  onDownload,
+  onKeepLocal,
+  onUseServer,
+}: {
+  saved: boolean;
+  onDownload: () => void;
+  onKeepLocal: () => void;
+  onUseServer: () => void;
+}) {
+  const [downloaded, setDownloaded] = useState(false);
+  const blocked = !saved && !downloaded;
+  const download = () => {
+    onDownload();
+    setDownloaded(true);
+  };
   return (
     <div
       className="no-print fixed inset-0 z-[70] flex items-center justify-center bg-black/60 backdrop-blur-sm px-5"
@@ -506,20 +656,34 @@ function SyncConflictDialog({ onKeepLocal, onUseServer }: { onKeepLocal: () => v
           Qual versão dos dados manter?
         </h2>
         <p className="text-sm text-base-muted">
-          Você fez alterações neste aparelho enquanto ele estava sem conexão com o servidor. O servidor também tem
-          dados salvos, que podem ser mais recentes se você usou outro aparelho.
+          Este aparelho tem alterações que não foram salvas no servidor, e os dados do servidor são diferentes.
+          Eles podem ser mais recentes se você usou outro aparelho.
         </p>
-        <p className="text-sm text-base-muted">A versão que você não escolher será descartada.</p>
+        <p className="text-sm text-base-muted">
+          {saved
+            ? 'Guardamos as duas versões neste aparelho, em Configurações → Cópias de conflito.'
+            : 'Não há espaço para guardar as duas versões neste aparelho. Baixe as cópias antes de escolher.'}
+        </p>
         <div className="flex flex-col gap-2">
+          {!saved && (
+            <button
+              onClick={download}
+              className="w-full py-2.5 rounded-xl bg-amber-500 text-black text-sm font-semibold active:opacity-80"
+            >
+              Baixar as duas cópias
+            </button>
+          )}
           <button
             onClick={onKeepLocal}
-            className="w-full py-2.5 rounded-xl bg-emerald text-black text-sm font-semibold active:opacity-80"
+            disabled={blocked}
+            className="w-full py-2.5 rounded-xl bg-emerald text-black text-sm font-semibold active:opacity-80 disabled:opacity-40"
           >
             Manter as deste aparelho
           </button>
           <button
             onClick={onUseServer}
-            className="w-full py-2.5 rounded-xl bg-base-surface border border-base-border text-sm font-semibold active:bg-base-hover/5"
+            disabled={blocked}
+            className="w-full py-2.5 rounded-xl bg-base-surface border border-base-border text-sm font-semibold active:bg-base-hover/5 disabled:opacity-40"
           >
             Usar as do servidor
           </button>
@@ -527,6 +691,13 @@ function SyncConflictDialog({ onKeepLocal, onUseServer }: { onKeepLocal: () => v
       </div>
     </div>
   );
+}
+
+function downloadBothVersions(local: AppData, server: AppData) {
+  const copy: ConflictCopy = { id: '', userId: '', createdAt: new Date().toISOString(), local, server };
+  for (const side of ['local', 'server'] as const) {
+    downloadBackup({ name: conflictFileName(copy, side), createdAt: copy.createdAt, data: copy[side] });
+  }
 }
 
 // Fallback do Suspense enquanto o chunk da view (code-split) é baixado.

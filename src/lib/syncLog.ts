@@ -19,6 +19,9 @@ export type SyncLogEvent =
   | 'leitura_falhou'
   | 'gravacao_ok'
   | 'gravacao_falhou'
+  | 'gravacao_recusada_versao'
+  | 'pendentes_enviadas'
+  | 'atualizado_do_servidor'
   | 'conflito_detectado'
   | 'conflito_manteve_aparelho'
   | 'conflito_usou_servidor';
