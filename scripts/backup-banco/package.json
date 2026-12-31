@@ -1,0 +1,11 @@
+{
+  "name": "backup-banco",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "backup": "node backup.mjs"
+  },
+  "dependencies": {
+    "pg": "^8.23.1"
+  }
+}
