@@ -161,7 +161,7 @@ describe('ciclo de vida do aluno — getStudentStatusOnDate / isStudentActiveOnD
     expect(isStudentActiveOnDate(data, aluno.id, '2030-01-01')).toBe(true);
   });
 
-  it('2. uma única matrícula ATIVO aberta (caso Rocilda): não conta como histórico real, mantém fallback legado', () => {
+  it('2. uma única matrícula ATIVO aberta: não conta como histórico real, mantém fallback legado', () => {
     // dataAdesao escalar nula + uma única ATIVO aberta criada pelo fluxo legado (ex.: buildSeedData
     // antigo, ou primeiro save de um aluno sem preencher "Data de adesão").
     const aluno = buildAluno({ dataAdesao: undefined });

@@ -153,11 +153,11 @@ Carregados automaticamente quando não há dados salvos:
 
 | Dias | Horário | Alunos |
 |---|---|---|
-| Seg, Qua, Sex | 07:00 | Mauricio, Adriana |
-| Seg, Qua, Sex | 08:00 | Fernanda |
-| Seg, Qua, Sex | 10:00 | Rocilda, Cris |
-| Seg, Qua | 09:00 | Maria Luiza |
-| Ter, Qui | 07:00 | Rodrigo |
+| Seg, Qua, Sex | 07:00 | Aluno Exemplo 1, Aluno Exemplo 2 |
+| Seg, Qua, Sex | 08:00 | Aluno Exemplo 3 |
+| Seg, Qua, Sex | 10:00 | Aluno Exemplo 4, Aluno Exemplo 5 |
+| Seg, Qua | 09:00 | Aluno Exemplo 6 |
+| Ter, Qui | 07:00 | Aluno Exemplo 7 |
 
 Planos fictícios de **8 ou 12 aulas/mês** e valores entre **R$ 90–120/aula** para teste de faturamento.
 
